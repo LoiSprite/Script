@@ -1,0 +1,530 @@
+-- ============================================================
+-- VŨ TRỤ LỢI SPRITE - AUTO TRADE BOT (ANIME PIXEL LEGENDS)
+-- Tự động nhận đơn từ loispriterb.com -> gửi Trade -> báo hoàn thành
+-- Dừng bot bất cứ lúc nào: _G.APL_TRADE.stop()
+-- ============================================================
+
+local API_CFG = {
+    BaseUrl = "https://loispriterb.com/api_autotrade.php",
+    ApiKey  = "LOISPRITE_BOT_2026_SECRET", -- Khớp với ô API Key trong Admin Panel
+    PollInterval = 5,   -- Giây giữa mỗi lần hỏi đơn mới
+    WaitJoinSec  = 25,  -- Chờ khách vào cùng server tối đa 25s trước khi nhường đơn khác
+    MaxAsks      = 5,   -- Số lần gửi lời mời trade liên tiếp nếu khách chưa bấm nhận
+    UnlockItems  = true,
+}
+
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local requestFn = (type(request) == "function" and request)
+    or (type(http_request) == "function" and http_request)
+    or (type(syn) == "table" and type(syn.request) == "function" and syn.request)
+    or (type(http) == "table" and type(http.request) == "function" and http.request)
+
+if not requestFn then
+    warn("[BotTrade] Executor không hỗ trợ hàm request() HTTP!")
+    return
+end
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 90)
+local TradeEv = Remotes and Remotes:WaitForChild("TradeEv", 30)
+if not TradeEv then
+    warn("[BotTrade] Không thấy Remotes.TradeEv")
+    return
+end
+
+if type(_G.APL_TRADE) == "table" and _G.APL_TRADE.stop then _G.APL_TRADE.stop() end
+local running = true
+local connections = {}
+
+local function log(...) print("[BotTrade]", ...) end
+
+local function apiPost(action, bodyTable)
+    local ok, res = pcall(requestFn, {
+        Url = API_CFG.BaseUrl .. "?action=" .. action,
+        Method = "POST",
+        Headers = {
+            ["Content-Type"] = "application/json",
+            ["X-Bot-Key"] = API_CFG.ApiKey,
+        },
+        Body = HttpService:JSONEncode(bodyTable or {}),
+    })
+    if not ok or type(res) ~= "table" or not res.Body then return nil end
+    local decOk, decoded = pcall(HttpService.JSONDecode, HttpService, res.Body)
+    return decOk and decoded or nil
+end
+
+local function invoke(name, ...)
+    local remote = Remotes:FindFirstChild(name)
+    if not remote then return nil end
+    local ok, res = pcall(remote.InvokeServer, remote, ...)
+    return ok and res or nil
+end
+
+local function isOk(res) return type(res) == "table" and res.ok == true end
+local function msgOf(res)
+    if type(res) == "table" then return tostring(res.msg or res.err or res.error or "bị từ chối") end
+    return "server không phản hồi"
+end
+
+-- ============================================================
+-- ĐỌC DỮ LIỆU TÚI ĐỒ
+-- ============================================================
+local function tryRequire(...)
+    local node = ReplicatedStorage
+    for _, part in ipairs({ ... }) do node = node and node:FindFirstChild(part) end
+    if not node then return nil end
+    local ok, mod = pcall(require, node)
+    return ok and type(mod) == "table" and mod or nil
+end
+
+local feedData = nil
+local function startReplicatorFeed()
+    local folder = ReplicatedStorage:WaitForChild("__ReplicatorInternal", 30)
+    local ev = folder and folder:WaitForChild("RemoteEvent", 30)
+    if not ev then return end
+    local buf, pos = nil, 0
+    local readValue
+    local function num(reader, size) local v = reader(buf, pos); pos = pos + size; return v end
+    local function str(n) local s = n > 0 and buffer.readstring(buf, pos, n) or ""; pos = pos + n; return s end
+    readValue = function()
+        local t = num(buffer.readu8, 1)
+        if t == 0 then return nil elseif t == 1 then return false elseif t == 2 then return true
+        elseif t == 3 then return num(buffer.readu8, 1) elseif t == 4 then return num(buffer.readu16, 2)
+        elseif t == 5 then return num(buffer.readu32, 4) elseif t == 6 then return num(buffer.readi8, 1)
+        elseif t == 7 then return num(buffer.readi16, 2) elseif t == 8 then return num(buffer.readi32, 4)
+        elseif t == 9 then return num(buffer.readf64, 8) elseif t == 10 then return str(num(buffer.readu8, 1))
+        elseif t == 11 then return str(num(buffer.readu16, 2)) elseif t == 12 or t == 13 then return str(num(buffer.readu32, 4))
+        elseif t == 16 then return {}
+        elseif t == 17 then local arr = {}; for i = 1, num(buffer.readu32, 4) do arr[i] = readValue() end; return arr
+        elseif t == 21 then local map = {}; while buffer.readu8(buf, pos) ~= 255 do local k = readValue(); map[k] = readValue() end; pos = pos + 1; return map end
+        error("tag lạ " .. tostring(t))
+    end
+    local function applyPatch(old, patch)
+        if type(patch) == "table" and patch.__none == "__none" then return nil end
+        if type(old) ~= "table" or type(patch) ~= "table" then return patch end
+        local isArray = old[1] ~= nil
+        for k, v in next, patch do
+            local key = isArray and type(k) == "string" and tonumber(k) or k
+            old[key] = applyPatch(old[key] or {}, v)
+        end
+        return old
+    end
+    local names = {}
+    table.insert(connections, ev.OnClientEvent:Connect(function(payload)
+        if typeof(payload) ~= "buffer" or buffer.len(payload) == 0 then return end
+        buf, pos = payload, 0
+        local ok, packets = pcall(readValue)
+        if not ok or type(packets) ~= "table" then return end
+        for _, p in ipairs(packets) do
+            if p[1] == "\0" then names[p[2]] = p[3]; if p[3] == "PlayerData" then feedData = p[4] end
+            elseif p[1] == "\1" and names[p[2]] == "PlayerData" and feedData then feedData = applyPatch(feedData, p[3]) end
+        end
+    end))
+    ev:FireServer()
+    local ready = Remotes:FindFirstChild("Ready")
+    if ready then ready:FireServer() end
+end
+
+local PlayerData = tryRequire("Client", "PlayerData")
+local function getData()
+    if PlayerData then
+        local ok, d = pcall(PlayerData.Get)
+        if ok and type(d) == "table" and d.level ~= nil then return d end
+    end
+    return feedData
+end
+
+local function waitForData()
+    local t0, feedStarted = os.clock(), false
+    while running and not getData() do
+        local waited = os.clock() - t0
+        if not feedStarted and (not PlayerData or waited > 10) then feedStarted = true; task.spawn(startReplicatorFeed) end
+        if waited > 60 then return nil end
+        task.wait(0.25)
+    end
+    return getData()
+end
+
+-- ============================================================
+-- TỪ ĐIỂN TÊN VẬT PHẨM -> MÃ TRADE
+-- ============================================================
+local index = {}
+local function norm(s) return (string.gsub(string.lower(tostring(s or "")), "[^%w]", "")) end
+local function addName(name, entry) local n = norm(name); if n ~= "" and not index[n] then index[n] = entry end end
+local function addStack(key, field, ...)
+    local entry = { kind = "egg", key = key, field = field, label = (...) or key }
+    addName(key, entry)
+    for _, name in ipairs({ ... }) do addName(name, entry) end
+end
+
+local function buildIndex()
+    local Pets = tryRequire("Shared", "Pets")
+    local Equip = tryRequire("Shared", "Equip")
+    local Defs = tryRequire("Shared", "Defs")
+
+    addStack("sc_soulking", "sc_soulking", "Soul King")
+    addStack("sc_herox", "sc_herox", "Number One Hero")
+    addStack("sc_despair", "sc_despair", "Absolute Despair")
+    addStack("sc_moonfang", "sc_moonfang", "Final Moon Fang")
+    addStack("sc_lioness", "sc_lioness", "Crimson Lioness")
+    addStack("egg", "petEggs", "Pet Egg")
+    addStack("beast", "beastEggs", "Beast Egg")
+    addStack("lootbag", "lootBags", "Guild Loot Bag")
+    addStack("wbbag", "wbBags", "World Boss Loot Bag")
+    addStack("mtoken", "mythicTokens", "Mythic Token")
+    addStack("ekey", "elemKeys", "Elemental Key")
+    addStack("captoken", "capSpins", "Pet Capsule Token")
+    addStack("psk_timeking", "psk_timeking", "Time Emperor", "Time Emperor Skin")
+    addStack("psk_lightelf", "psk_lightelf", "Light Elf", "Light Elf Skin")
+    addStack("psk_windcape", "psk_windcape", "Wind Prodigy", "Wind Prodigy Skin")
+    addStack("psk_katana", "psk_katana", "Night Blade", "Night Blade Skin")
+    addStack("psk_rookie", "psk_rookie", "Green Rookie", "Green Rookie Skin")
+    addStack("fsk_whitecloak", "fsk_whitecloak", "White Cloak", "White Cloak Skin")
+
+    for key, name in pairs({
+        pet_dragon = "Wish Dragon", pet_queen = "Cursed Queen", pet_bj_ten = "Ten-Tails",
+        pet_wheel = "Wheel Guardian", pet_fox = "Nine-Tailed Fox", pet_bj_fox = "Nine-Tail Chakra Fox",
+        pet_bj_sand = "One-Tail Tanuki", pet_bj_cat = "Two-Tail Cat", pet_bj_turtle = "Three-Tail Turtle",
+        pet_bj_ape = "Four-Tail Ape", pet_bj_horse = "Five-Tail Horse", pet_bj_slug = "Six-Tail Slug",
+        pet_bj_beetle = "Seven-Tail Beetle", pet_bj_ox = "Eight-Tail Ox",
+    }) do
+        local entry = { kind = "pet", key = key, label = name }
+        addName(key, entry); addName(name, entry)
+    end
+
+    for key, name in pairs({
+        eq_sb_cannon = "Golden Dragon Cannon", eq_gl_staff = "Staff of Seven Jewels",
+        eq_tw_scythe = "Fused Devil Scythe", eq_rd_maw = "Arsenal Horror's Maw",
+        eq_sb_mantle = "Heavenly Dragon Mantle", eq_sb_throne = "Cloud Lotus Throne",
+        eq_wb_breaker = "Devilbreaker", eq_wb_carapace = "Abyssal Carapace", eq_gb_hand = "Event Horizon",
+        eq_vd_eclipse = "Crown of the Black Eclipse", eq_sk_bulwark = "Undying Rose Bulwark",
+        eq_ef_fang = "Hellfire Fang", eq_ew_scythe = "Beast's End Scythe", eq_el_lance = "Lance of the First",
+        eq_en_fan = "Thousand-Hand Fan", eq_ed_flail = "Judgment Flail", eq_s2_bat = "Blazing Bat",
+        eq_c2_staff = "Three-Section Staff", eq_v2_katana = "Slime Lord's Katana", eq_n2_scythe = "Mad Clown Scythe",
+    }) do
+        local entry = { kind = "gear", key = key, label = name }
+        addName(key, entry); addName(name, entry)
+    end
+
+    if Pets then
+        for _, s in ipairs(Pets.Stacks or {}) do
+            if not s.bound then
+                addStack(s.key, s.field, s.name)
+                if s.char and Defs then
+                    local ok, form = pcall(Defs.Form, s.char, false)
+                    if ok and type(form) == "table" then addStack(s.key, s.field, form.name) end
+                end
+            end
+        end
+        for key, def in pairs(Pets.Defs or {}) do
+            local entry = { kind = "pet", key = key, label = def.name }
+            addName(key, entry); addName(def.name, entry)
+        end
+    end
+    if Equip then
+        for key, def in pairs(Equip.Defs or {}) do
+            local entry = { kind = "gear", key = key, label = def.name }
+            addName(key, entry); addName(def.name, entry)
+        end
+    end
+end
+
+local function isWorn(d, gearId)
+    for _, slots in pairs(type(d.equip) == "table" and d.equip or {}) do
+        for _, id in pairs(type(slots) == "table" and slots or {}) do
+            if id == gearId then return true end
+        end
+    end
+    return type(d.smithPending) == "table" and d.smithPending.id == gearId
+end
+
+local sentIds = {}
+local function pickFromBag(d, want, reserved)
+    local e, picks = want.entry, {}
+    if e.kind == "egg" then
+        local qty = math.min(want.left, math.floor(tonumber(d[e.field]) or 0) - (reserved[e.key] or 0))
+        if qty > 0 then
+            reserved[e.key] = (reserved[e.key] or 0) + qty
+            table.insert(picks, { kind = "egg", id = e.key, qty = qty })
+        end
+        return picks
+    end
+    local bag = e.kind == "pet" and d.petBag or d.gear
+    for id, item in pairs(type(bag) == "table" and bag or {}) do
+        if #picks >= want.left then break end
+        local match = false
+        if type(item) == "table" and not sentIds[id] and not reserved[id] then
+            if e.kind == "pet" then
+                local shiny = item.sh ~= nil and item.sh ~= false
+                match = item.k == e.key and (want.shiny == "any" or shiny == (want.shiny == true))
+            else
+                match = item.t == e.key and (tonumber(item.r) or 1) >= 4 and not isWorn(d, id)
+            end
+        end
+        if match then
+            reserved[id] = true
+            table.insert(picks, { kind = e.kind, id = id, qty = 1 })
+        end
+    end
+    return picks
+end
+
+-- ============================================================
+-- XỬ LÝ KHUNG TRADE
+-- ============================================================
+local trade = nil
+local outcome = nil
+local offerReady = false
+local readyBusy = false
+
+local function pressReady()
+    if not trade or trade.youReady or readyBusy or not offerReady then return end
+    readyBusy = true
+    task.spawn(function()
+        task.wait(0.15)
+        if trade and not trade.youReady then
+            local res = invoke("Trade", "ready", true)
+            if not isOk(res) then log("Chưa ready được:", msgOf(res)) end
+        end
+        readyBusy = false
+    end)
+end
+
+local function findPartnerByName(targetName)
+    local low = string.lower(tostring(targetName or ""))
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= Players.LocalPlayer and string.lower(pl.Name) == low then
+            return pl
+        end
+    end
+    return nil
+end
+
+table.insert(connections, TradeEv.OnClientEvent:Connect(function(kind, payload)
+    if not running then return end
+    local data = type(payload) == "table" and payload or {}
+    if kind == "request" then
+        local fromId = tonumber(data.fromId) or 0
+        if fromId > 0 then task.spawn(invoke, "Trade", "no", fromId) end
+    elseif kind == "open" then
+        trade, outcome, offerReady = data, nil, false
+        log("Khung trade đã mở với", tostring(data.partner))
+    elseif kind == "update" then
+        trade = data
+        pressReady()
+    elseif kind == "done" or kind == "closed" or kind == "failed" or kind == "declined" then
+        trade, offerReady = nil, false
+        outcome = { kind = kind, msg = tostring(data.msg or (data.by and (tostring(data.by) .. " từ chối")) or kind) }
+    end
+end))
+
+local function waitFor(seconds, cond)
+    local t0 = os.clock()
+    while running and os.clock() - t0 < seconds do
+        if cond() then return true end
+        task.wait(0.1)
+    end
+    return cond()
+end
+
+local function addOne(pick)
+    if pick.kind == "egg" then return invoke("Trade", "add", "egg", pick.id, pick.qty) end
+    local lockRemote = pick.kind == "pet" and "Pet" or "Gear"
+    if pick.kind == "pet" and (getData() or {}).petId == pick.id then
+        invoke("Pet", "unequip")
+        task.wait(0.15)
+    end
+    local res = invoke("Trade", "add", pick.kind, pick.id)
+    if API_CFG.UnlockItems and not isOk(res) and string.find(string.lower(msgOf(res)), "lock", 1, true) then
+        invoke(lockRemote, "lock", pick.id, false)
+        task.wait(0.12)
+        res = invoke("Trade", "add", pick.kind, pick.id)
+        if not isOk(res) then invoke(lockRemote, "lock", pick.id, true) end
+    end
+    return res
+end
+
+local function processOrder(d, order)
+    local orderId = order.id
+    local targetName = order.roblox_username
+    local totalQty = tonumber(order.quantity) or 1
+    local alreadyDelivered = tonumber(order.delivered_qty) or 0
+    local leftQty = math.max(0, totalQty - alreadyDelivered)
+
+    local n = norm(order.item_name)
+    local shiny = order.is_shiny == true
+    local entry = index[n]
+    if not entry and string.sub(n, 1, 5) == "shiny" then
+        entry = index[string.sub(n, 6)]
+        shiny = true
+    end
+
+    if not entry then
+        apiPost("out_of_stock", { order_id = orderId, note = "Tên vật phẩm '" .. tostring(order.item_name) .. "' chưa có trong từ điển Bot." })
+        return
+    end
+
+    local want = { entry = entry, left = leftQty, shiny = shiny, fails = 0, label = order.display_name or entry.label }
+    local asks = 0
+
+    while running and want.left > 0 do
+        d = getData() or d
+        local reserved = {}
+        local picks = pickFromBag(d, want, reserved)
+        local deliveredNow = totalQty - want.left
+
+        if #picks == 0 or want.fails >= 2 then
+            if deliveredNow > 0 then
+                apiPost("partial_complete", { order_id = orderId, delivered_qty = deliveredNow })
+            else
+                apiPost("out_of_stock", { order_id = orderId, note = "Túi Bot hết vật phẩm " .. want.label .. " — Đã hoàn tiền 100%." })
+            end
+            return
+        end
+
+        local partner = findPartnerByName(targetName)
+        if not partner then
+            log("Đơn #" .. orderId .. ": Chờ khách", targetName, "vào server...")
+            apiPost("progress", {
+                order_id = orderId,
+                delivered_qty = deliveredNow,
+                note = "Đang chờ " .. targetName .. " vào cùng server với Bot..."
+            })
+            local joined = waitFor(API_CFG.WaitJoinSec, function() return findPartnerByName(targetName) ~= nil end)
+            if not joined then
+                apiPost("release", {
+                    order_id = orderId,
+                    delivered_qty = deliveredNow,
+                    note = "Đang chờ khách " .. targetName .. " vào game (nhường lượt tạm thời)..."
+                })
+                return
+            end
+            partner = findPartnerByName(targetName)
+        end
+
+        if partner and not trade then
+            asks = asks + 1
+            outcome = nil
+            log("Gửi lời mời Trade đơn #" .. orderId .. " tới", partner.Name)
+            apiPost("progress", {
+                order_id = orderId,
+                delivered_qty = deliveredNow,
+                note = "Bot đã gửi lời mời Trade cho " .. partner.Name .. " (lần " .. asks .. "), hãy bấm Chấp nhận!"
+            })
+            local res = invoke("Trade", "ask", partner.UserId)
+            if isOk(res) or trade then
+                waitFor(32, function() return trade ~= nil or outcome ~= nil end)
+            else
+                log("Server từ chối lời mời:", msgOf(res))
+            end
+        end
+
+        if trade then
+            asks = 0
+            local added = {}
+            for _, pick in ipairs(picks) do
+                if not trade then break end
+                local res = addOne(pick)
+                if isOk(res) then
+                    want.fails = 0
+                    table.insert(added, pick)
+                else
+                    log("Không thêm được:", msgOf(res))
+                    if #added == 0 then want.fails = want.fails + 1 end
+                    break
+                end
+                task.wait(0.08)
+            end
+
+            if trade and #added > 0 then
+                offerReady = true
+                pressReady()
+                waitFor(45, function() return outcome ~= nil end)
+            end
+            if trade then
+                invoke("Trade", "cancel")
+                waitFor(3, function() return outcome ~= nil end)
+                trade = nil
+            end
+
+            if outcome and outcome.kind == "done" then
+                for _, pk in ipairs(added) do
+                    want.left = want.left - pk.qty
+                    if pk.kind ~= "egg" then sentIds[pk.id] = true end
+                end
+                local newDelivered = totalQty - want.left
+                log("Đơn #" .. orderId .. ": Đã giao " .. newDelivered .. "/" .. totalQty)
+                if want.left > 0 then
+                    apiPost("progress", {
+                        order_id = orderId,
+                        delivered_qty = newDelivered,
+                        note = "Đã giao " .. newDelivered .. "/" .. totalQty .. ", đang mở trade tiếp phần còn lại..."
+                    })
+                    task.wait(2)
+                end
+            else
+                task.wait(4)
+            end
+        elseif asks >= API_CFG.MaxAsks then
+            apiPost("release", {
+                order_id = orderId,
+                delivered_qty = totalQty - want.left,
+                note = "Bot đã gửi " .. asks .. " lời mời nhưng chưa thấy chấp nhận. Hãy đứng yên trong server để nhận lại!"
+            })
+            return
+        else
+            task.wait(6)
+        end
+    end
+
+    if want.left <= 0 then
+        log("Đơn #" .. orderId .. " HOÀN THÀNH 100%!")
+        apiPost("complete", { order_id = orderId })
+    end
+end
+
+-- ============================================================
+-- VÒNG LẶP CHÍNH CỦA BOT
+-- ============================================================
+_G.APL_TRADE = {
+    stop = function()
+        running = false
+        for _, c in ipairs(connections) do pcall(c.Disconnect, c) end
+        if trade then task.spawn(invoke, "Trade", "cancel") end
+        log("Đã dừng Bot Auto Trade.")
+    end,
+}
+
+task.spawn(function()
+    while running do
+        task.wait(1)
+        pressReady()
+    end
+end)
+
+task.spawn(function()
+    local d = waitForData()
+    if not d then return warn("[BotTrade] Không đọc được dữ liệu túi đồ!") end
+    if type(d.verify) == "table" and d.verify.Trade then
+        return warn("[BotTrade] Acc Bot chưa xác minh Roblox nên game không cho trade!")
+    end
+    buildIndex()
+    log("Bot Auto Trade đã khởi động và sẵn sàng nhận đơn từ loispriterb.com!")
+
+    while running do
+        local online = {}
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if pl ~= Players.LocalPlayer then table.insert(online, pl.Name) end
+        end
+
+        local res = apiPost("poll", { online_players = online })
+        if res and res.ok and res.has_order and type(res.order) == "table" then
+            processOrder(d, res.order)
+            task.wait(1.5)
+        else
+            task.wait(API_CFG.PollInterval)
+        end
+    end
+end)
