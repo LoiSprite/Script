@@ -240,6 +240,18 @@ local function isWorn(d, gearId)
     return type(d.smithPending) == "table" and d.smithPending.id == gearId
 end
 
+local EquipMod = nil
+local RANK_ORDER = { D = 1, C = 2, B = 3, A = 4, S = 5, ["S+"] = 6 }
+
+local function getGearRank(item)
+    if not EquipMod then EquipMod = tryRequire("Shared", "Equip") end
+    if not EquipMod or type(EquipMod.Grade) ~= "function" then return "" end
+    local ok, g = pcall(EquipMod.Grade, item)
+    if not ok then return "" end
+    if type(g) == "table" then return string.upper(tostring(g.id or "")) end
+    return string.upper(tostring(g or ""))
+end
+
 local sentIds = {}
 local function pickFromBag(d, want, reserved)
     local e, picks = want.entry, {}
@@ -251,26 +263,53 @@ local function pickFromBag(d, want, reserved)
         end
         return picks
     end
+
     local bag = e.kind == "pet" and d.petBag or d.gear
-    for id, item in pairs(type(bag) == "table" and bag or {}) do
-        if #picks >= want.left then break end
-        local match = false
-        if type(item) == "table" and not sentIds[id] and not reserved[id] then
-            if e.kind == "pet" then
+    if e.kind == "pet" then
+        for id, item in pairs(type(bag) == "table" and bag or {}) do
+            if #picks >= want.left then break end
+            if type(item) == "table" and not sentIds[id] and not reserved[id] then
                 local shiny = item.sh ~= nil and item.sh ~= false
-                match = item.k == e.key and (want.shiny == "any" or shiny == (want.shiny == true))
-            else
-                match = item.t == e.key and (tonumber(item.r) or 1) >= 4 and not isWorn(d, id)
+                if item.k == e.key and (want.shiny == "any" or shiny == (want.shiny == true)) then
+                    reserved[id] = true
+                    table.insert(picks, { kind = "pet", id = id, qty = 1 })
+                end
             end
         end
-        if match then
-            reserved[id] = true
-            table.insert(picks, { kind = e.kind, id = id, qty = 1 })
+        return picks
+    end
+
+    -- Lọc trang bị (gear) theo đúng Rank
+    local candidates = {}
+    local wantRank = tostring(want.rank or "")
+    for id, item in pairs(type(bag) == "table" and bag or {}) do
+        if type(item) == "table" and not sentIds[id] and not reserved[id] then
+            if item.t == e.key and (tonumber(item.r) or 1) >= 4 and not isWorn(d, id) then
+                local gRank = getGearRank(item)
+                if wantRank ~= "" then
+                    -- Khách mua đúng Rank (S+, S, A, B, C, D) -> phải khớp chính xác
+                    if gRank == wantRank then
+                        table.insert(candidates, { id = id, score = RANK_ORDER[gRank] or 99 })
+                    end
+                else
+                    -- Khách mua bản thường (không gắn Rank) -> né Rank S và S+ để không bị lỗ
+                    if gRank ~= "S" and gRank ~= "S+" then
+                        table.insert(candidates, { id = id, score = RANK_ORDER[gRank] or 0 })
+                    end
+                end
+            end
         end
+    end
+
+    -- Ưu tiên lấy từ Rank thấp lên cao nếu mua bản thường
+    table.sort(candidates, function(a, b) return a.score < b.score end)
+    for _, c in ipairs(candidates) do
+        if #picks >= want.left then break end
+        reserved[c.id] = true
+        table.insert(picks, { kind = "gear", id = c.id, qty = 1 })
     end
     return picks
 end
-
 -- ============================================================
 -- XỬ LÝ KHUNG TRADE
 -- ============================================================
@@ -366,7 +405,11 @@ local function processOrder(d, order)
         return
     end
 
-    local want = { entry = entry, left = leftQty, shiny = shiny, fails = 0, label = order.display_name or entry.label }
+    local wantRank = string.upper(tostring(order.item_rank or order.rank or ""))
+    wantRank = string.gsub(wantRank, "^RANK%s*", "")
+    wantRank = string.gsub(wantRank, "%s+", "")
+
+    local want = { entry = entry, left = leftQty, shiny = shiny, rank = wantRank, fails = 0, label = order.display_name or entry.label }
     local asks = 0
 
     while running and want.left > 0 do
