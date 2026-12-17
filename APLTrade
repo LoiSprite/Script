@@ -286,7 +286,7 @@ local function pickFromBag(d, want, reserved)
         if type(item) == "table" and not sentIds[id] and not reserved[id] then
             if item.t == e.key and (tonumber(item.r) or 1) >= 4 and not isWorn(d, id) then
                 local gRank = getGearRank(item)
-                if wantRank ~= "" then
+                                if wantRank ~= "" and wantRank ~= "RANDOM" then
                     -- Khách mua đúng Rank (S+, S, A, B, C, D) -> phải khớp chính xác
                     if gRank == wantRank then
                         table.insert(candidates, { id = id, score = RANK_ORDER[gRank] or 99 })
