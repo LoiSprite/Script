@@ -1,21 +1,31 @@
 -- ============================================================
--- VŨ TRỤ LỢI SPRITE - AUTO TRADE BOT (ANIME PIXEL LEGENDS)
--- Tự động nhận đơn từ loispriterb.com -> gửi Trade -> báo hoàn thành
+-- VŨ TRỤ LỢI SPRITE - AUTO TRADE BOT V4 (MULTI-BOT 3 ACC + AUTO HOP)
+-- Dùng chung 1 file cho cả 3 acc: tự báo kho đồ, tự né trùng server, Anti-AFK
 -- Dừng bot bất cứ lúc nào: _G.APL_TRADE.stop()
 -- ============================================================
 
 local API_CFG = {
-    BaseUrl = "https://loispriterb.com/api_autotrade.php",
-    ApiKey  = "LOISPRITE_BOT_2026_SECRET", -- Khớp với ô API Key trong Admin Panel
-    PollInterval = 5,   -- Giây giữa mỗi lần hỏi đơn mới
-    WaitJoinSec  = 25,  -- Chờ khách vào cùng server tối đa 25s trước khi nhường đơn khác
-    MaxAsks      = 5,   -- Số lần gửi lời mời trade liên tiếp nếu khách chưa bấm nhận
-    UnlockItems  = true,
+    BaseUrl           = "https://loispriterb.com/api_autotrade.php",
+    ApiKey            = "LOISPRITE_BOT_2026_SECRET", -- Khớp với ô API Key trong Admin Panel
+    PollInterval      = 4,   -- Giây giữa mỗi lần hỏi đơn mới
+    HeartbeatInterval = 30,  -- Giây giữa mỗi lần đồng bộ kho đồ & số người lên web
+    WaitJoinSec       = 20,  -- Dự phòng nếu khách vừa thoát tạm thời
+    MaxAsks           = 5,   -- Số lần gửi lời mời trade liên tiếp nếu khách chưa bấm nhận
+    UnlockItems       = true,
 }
 
-local HttpService = game:GetService("HttpService")
-local Players = game:GetService("Players")
+local HOP_CFG = {
+    Enabled       = true, -- Đổi thành false nếu chỉ muốn tắt Auto Server Hop
+    HopAtPlayers  = 23,   -- Tự nhảy khi server chạm >= 23/25 người (chỉ còn <= 2 slot)
+    TargetMaxPlay = 16,   -- Chỉ nhảy sang server vắng có <= 16 người (còn >= 9 slot)
+    CooldownSec   = 180,  -- Giãn cách tối thiểu 3 phút giữa 2 lần nhảy tránh 429 & đuổi bắt
+}
+
+local HttpService       = game:GetService("HttpService")
+local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService   = game:GetService("TeleportService")
+local VirtualUser       = game:GetService("VirtualUser")
 
 local requestFn = (type(request) == "function" and request)
     or (type(http_request) == "function" and http_request)
@@ -38,9 +48,21 @@ if type(_G.APL_TRADE) == "table" and _G.APL_TRADE.stop then _G.APL_TRADE.stop() 
 local running = true
 local connections = {}
 
-local function log(...) print("[BotTrade]", ...) end
+-- Chống kick AFK sau 20 phút
+table.insert(connections, Players.LocalPlayer.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end))
+
+local function log(...) print("[BotTrade][" .. Players.LocalPlayer.Name .. "]", ...) end
 
 local function apiPost(action, bodyTable)
+    local payload = type(bodyTable) == "table" and bodyTable or {}
+    if payload.bot_username == nil then
+        payload.bot_username = Players.LocalPlayer.Name
+    end
     local ok, res = pcall(requestFn, {
         Url = API_CFG.BaseUrl .. "?action=" .. action,
         Method = "POST",
@@ -48,10 +70,9 @@ local function apiPost(action, bodyTable)
             ["Content-Type"] = "application/json",
             ["X-Bot-Key"] = API_CFG.ApiKey,
         },
-        Body = HttpService:JSONEncode(bodyTable or {}),
+        Body = HttpService:JSONEncode(payload),
     })
     if not ok or type(res) ~= "table" or not res.Body then return nil end
-    -- Thêm 3 dòng này để báo lỗi lên console nếu sai key
     if res.StatusCode == 403 then
         warn("[BotTrade] Bị từ chối 403 - Sai API Key hoặc hosting chặn header X-Bot-Key!")
     end
@@ -257,6 +278,55 @@ local function getGearRank(item)
 end
 
 local sentIds = {}
+
+-- Đếm số lượng thực tế trong túi đồ khớp với 1 dòng trade_items trên web
+local function countInBag(d, itemName, isShiny, rawRank)
+    if type(d) ~= "table" then return 0 end
+    local n = norm(itemName)
+    local shiny = (isShiny == true)
+    local entry = index[n]
+    if not entry and string.sub(n, 1, 5) == "shiny" then
+        entry = index[string.sub(n, 6)]
+        shiny = true
+    end
+    if not entry then return 0 end
+
+    if entry.kind == "egg" then
+        return math.max(0, math.floor(tonumber(d[entry.field]) or 0))
+    end
+
+    local count = 0
+    if entry.kind == "pet" then
+        for id, item in pairs(type(d.petBag) == "table" and d.petBag or {}) do
+            if type(item) == "table" and not sentIds[id] then
+                local itemShiny = item.sh ~= nil and item.sh ~= false
+                if item.k == entry.key and itemShiny == shiny then
+                    count = count + 1
+                end
+            end
+        end
+        return count
+    end
+
+    local wantRank = string.upper(tostring(rawRank or ""))
+    wantRank = string.gsub(wantRank, "^RANK%s*", "")
+    wantRank = string.gsub(wantRank, "%s+", "")
+
+    for id, item in pairs(type(d.gear) == "table" and d.gear or {}) do
+        if type(item) == "table" and not sentIds[id] then
+            if item.t == entry.key and (tonumber(item.r) or 1) >= 4 and not isWorn(d, id) then
+                local gRank = getGearRank(item)
+                if wantRank ~= "" and wantRank ~= "RANDOM" then
+                    if gRank == wantRank then count = count + 1 end
+                else
+                    if gRank ~= "S" and gRank ~= "S+" then count = count + 1 end
+                end
+            end
+        end
+    end
+    return count
+end
+
 local function pickFromBag(d, want, reserved)
     local e, picks = want.entry, {}
     if e.kind == "egg" then
@@ -283,20 +353,17 @@ local function pickFromBag(d, want, reserved)
         return picks
     end
 
-    -- Lọc trang bị (gear) theo đúng Rank
     local candidates = {}
     local wantRank = tostring(want.rank or "")
     for id, item in pairs(type(bag) == "table" and bag or {}) do
         if type(item) == "table" and not sentIds[id] and not reserved[id] then
             if item.t == e.key and (tonumber(item.r) or 1) >= 4 and not isWorn(d, id) then
                 local gRank = getGearRank(item)
-                                if wantRank ~= "" and wantRank ~= "RANDOM" then
-                    -- Khách mua đúng Rank (S+, S, A, B, C, D) -> phải khớp chính xác
+                if wantRank ~= "" and wantRank ~= "RANDOM" then
                     if gRank == wantRank then
                         table.insert(candidates, { id = id, score = RANK_ORDER[gRank] or 99 })
                     end
                 else
-                    -- Khách mua bản thường (không gắn Rank) -> né Rank S và S+ để không bị lỗ
                     if gRank ~= "S" and gRank ~= "S+" then
                         table.insert(candidates, { id = id, score = RANK_ORDER[gRank] or 0 })
                     end
@@ -305,7 +372,6 @@ local function pickFromBag(d, want, reserved)
         end
     end
 
-    -- Ưu tiên lấy từ Rank thấp lên cao nếu mua bản thường
     table.sort(candidates, function(a, b) return a.score < b.score end)
     for _, c in ipairs(candidates) do
         if #picks >= want.left then break end
@@ -314,14 +380,117 @@ local function pickFromBag(d, want, reserved)
     end
     return picks
 end
+
 -- ============================================================
--- XỬ LÝ KHUNG TRADE
+-- ĐỒNG BỘ KHO ĐỒ & AUTO SERVER HOP TRÁNH TRÙNG 3 BOT
 -- ============================================================
+local catalogItems = {}
+local avoidJobIds = {}
+local failedJobIds = {}
+local lastHopTry = 0
+
+local function updateAvoidJobs(list)
+    if type(list) ~= "table" then return end
+    local map = {}
+    for _, jid in ipairs(list) do
+        if type(jid) == "string" and jid ~= "" then map[jid] = true end
+    end
+    avoidJobIds = map
+end
+
+local function sendHeartbeat(d)
+    local stockMap = {}
+    if type(d) == "table" then
+        for _, it in ipairs(catalogItems) do
+            local qty = countInBag(d, it.item_name, it.is_shiny, it.item_rank)
+            if qty > 0 then
+                stockMap[tostring(it.id)] = qty
+            end
+        end
+    end
+
+local res = apiPost("heartbeat", {
+    bot_user_id  = tonumber(Players.LocalPlayer.UserId) or 0,
+    job_id       = tostring(game.JobId or ""),
+    player_count = #Players:GetPlayers(),
+    max_players  = tonumber(Players.MaxPlayers) or 25,
+    stock_map    = stockMap,
+})
+    if res and res.ok then
+        updateAvoidJobs(res.avoid_job_ids)
+        if type(res.items) == "table" then
+            catalogItems = res.items
+        end
+        return true
+    end
+    return false
+end
+
 local trade = nil
 local outcome = nil
 local offerReady = false
 local readyBusy = false
 
+table.insert(connections, TeleportService.TeleportInitFailed:Connect(function(player, result, errMsg)
+    if player == Players.LocalPlayer then
+        warn("[BotTrade] Chuyển server thất bại:", tostring(result), tostring(errMsg))
+    end
+end))
+
+local function hopLowServer()
+    if not HOP_CFG.Enabled or trade then return false end
+    if (os.clock() - lastHopTry) < HOP_CFG.CooldownSec then return false end
+
+    local maxP = tonumber(Players.MaxPlayers) or 25
+    local curP = #Players:GetPlayers()
+    local triggerAt = math.min(HOP_CFG.HopAtPlayers, math.max(1, maxP - 2))
+    if curP < triggerAt then return false end
+
+    lastHopTry = os.clock()
+    log("Server sắp đầy (" .. curP .. "/" .. maxP .. "), đang tìm server vắng (<= " .. HOP_CFG.TargetMaxPlay .. " người)...")
+
+    local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true"
+    local ok, res = pcall(requestFn, { Url = url, Method = "GET" })
+    if not ok or type(res) ~= "table" or not res.Body then
+        warn("[BotTrade] Không lấy được danh sách server public.")
+        return false
+    end
+
+    local decOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+    if not decOk or type(data) ~= "table" or type(data.data) ~= "table" then return false end
+
+    local bestId, bestPlaying = nil, 999
+    for _, sv in ipairs(data.data) do
+        local sid = tostring(sv.id or "")
+        local playing = tonumber(sv.playing) or 999
+        if sid ~= "" and sid ~= tostring(game.JobId) and not avoidJobIds[sid] and not failedJobIds[sid] then
+            if playing >= 1 and playing <= HOP_CFG.TargetMaxPlay and playing < bestPlaying then
+                bestId = sid
+                bestPlaying = playing
+            end
+        end
+    end
+
+    if not bestId then
+        log("Chưa thấy server nào <= " .. HOP_CFG.TargetMaxPlay .. " người (khác 2 Bot kia), thử lại sau.")
+        return false
+    end
+
+    log("Đang chuyển sang server vắng hơn (" .. bestPlaying .. "/" .. maxP .. " người):", bestId)
+    local tpOk, tpErr = pcall(function()
+        TeleportService:TeleportToPlaceInstance(game.PlaceId, bestId, Players.LocalPlayer)
+    end)
+    if not tpOk then
+        failedJobIds[bestId] = true
+        warn("[BotTrade] Lỗi teleport:", tpErr)
+        return false
+    end
+    return true
+end
+
+-- ============================================================
+-- XỬ LÝ KHUNG TRADE
+-- ============================================================
 local function pressReady()
     if not trade or trade.youReady or readyBusy or not offerReady then return end
     readyBusy = true
@@ -433,18 +602,18 @@ local function processOrder(d, order)
 
         local partner = findPartnerByName(targetName)
         if not partner then
-            log("Đơn #" .. orderId .. ": Chờ khách", targetName, "vào server...")
+            log("Đơn #" .. orderId .. ": Chờ khách", targetName, "vào lại server...")
             apiPost("progress", {
                 order_id = orderId,
                 delivered_qty = deliveredNow,
-                note = "Đang chờ " .. targetName .. " vào cùng server với Bot..."
+                note = "Đang chờ " .. targetName .. " trong server cùng Bot " .. Players.LocalPlayer.Name .. "..."
             })
             local joined = waitFor(API_CFG.WaitJoinSec, function() return findPartnerByName(targetName) ~= nil end)
             if not joined then
                 apiPost("release", {
                     order_id = orderId,
                     delivered_qty = deliveredNow,
-                    note = "Đang chờ khách " .. targetName .. " vào game (nhường lượt tạm thời)..."
+                    note = "Đang chờ khách " .. targetName .. " vào server cùng Bot " .. Players.LocalPlayer.Name .. "..."
                 })
                 return
             end
@@ -458,7 +627,7 @@ local function processOrder(d, order)
             apiPost("progress", {
                 order_id = orderId,
                 delivered_qty = deliveredNow,
-                note = "Bot đã gửi lời mời Trade cho " .. partner.Name .. " (lần " .. asks .. "), hãy bấm Chấp nhận!"
+                note = "Bot " .. Players.LocalPlayer.Name .. " đã gửi lời mời Trade cho " .. partner.Name .. " (lần " .. asks .. "), hãy bấm Chấp nhận!"
             })
             local res = invoke("Trade", "ask", partner.UserId)
             if isOk(res) or trade then
@@ -507,7 +676,7 @@ local function processOrder(d, order)
                     apiPost("progress", {
                         order_id = orderId,
                         delivered_qty = newDelivered,
-                        note = "Đã giao " .. newDelivered .. "/" .. totalQty .. ", đang mở trade tiếp phần còn lại..."
+                        note = "Bot " .. Players.LocalPlayer.Name .. " đã giao " .. newDelivered .. "/" .. totalQty .. ", đang mở trade tiếp..."
                     })
                     task.wait(2)
                 end
@@ -518,7 +687,7 @@ local function processOrder(d, order)
             apiPost("release", {
                 order_id = orderId,
                 delivered_qty = totalQty - want.left,
-                note = "Bot đã gửi " .. asks .. " lời mời nhưng chưa thấy chấp nhận. Hãy đứng yên trong server để nhận lại!"
+                note = "Bot " .. Players.LocalPlayer.Name .. " đã gửi " .. asks .. " lời mời nhưng chưa thấy chấp nhận. Hãy đứng yên để nhận lại!"
             })
             return
         else
@@ -558,19 +727,46 @@ task.spawn(function()
         return warn("[BotTrade] Acc Bot chưa xác minh Roblox nên game không cho trade!")
     end
     buildIndex()
-    log("Bot Auto Trade đã khởi động và sẵn sàng nhận đơn từ loispriterb.com!")
+
+    -- Nhịp 1: lấy danh mục món đang bán từ web; Nhịp 2: báo ngay kho đồ thật của Bot lên web
+    sendHeartbeat(d)
+    task.wait(0.8)
+    sendHeartbeat(getData() or d)
+    local lastHb = os.clock()
+    local needSync = false
+
+    log("Bot V4 đã sẵn sàng! Kho đang đồng bộ tự động về loispriterb.com.")
 
     while running do
+        if needSync or (os.clock() - lastHb >= API_CFG.HeartbeatInterval) then
+            sendHeartbeat(getData() or d)
+            lastHb = os.clock()
+            needSync = false
+        end
+
         local online = {}
         for _, pl in ipairs(Players:GetPlayers()) do
             if pl ~= Players.LocalPlayer then table.insert(online, pl.Name) end
         end
 
-        local res = apiPost("poll", { online_players = online })
+        local res = apiPost("poll", {
+            online_players = online,
+            job_id         = tostring(game.JobId or ""),
+            player_count   = #Players:GetPlayers(),
+            max_players    = tonumber(Players.MaxPlayers) or 25,
+        })
+        if res and res.ok then
+            updateAvoidJobs(res.avoid_job_ids)
+        end
+
         if res and res.ok and res.has_order and type(res.order) == "table" then
-            processOrder(d, res.order)
-            task.wait(1.5)
+            processOrder(getData() or d, res.order)
+            needSync = true
+            task.wait(1.2)
         else
+            if res and res.ok and not res.has_order then
+                if hopLowServer() then task.wait(12) end
+            end
             task.wait(API_CFG.PollInterval)
         end
     end
