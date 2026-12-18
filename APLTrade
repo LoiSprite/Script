@@ -6,7 +6,7 @@
 
 local API_CFG = {
     BaseUrl           = "https://loispriterb.com/api_autotrade.php",
-    ApiKey            = "LOISPRITE_BOT_2026_SECRET", -- Khớp với ô API Key trong Admin Panel
+    ApiKey            = "LoiSpriteRB_AutoTrade_APL2026", -- Khớp với ô API Key trong Admin Panel
     PollInterval      = 4,   -- Giây giữa mỗi lần hỏi đơn mới
     HeartbeatInterval = 30,  -- Giây giữa mỗi lần đồng bộ kho đồ & số người lên web
     WaitJoinSec       = 20,  -- Dự phòng nếu khách vừa thoát tạm thời
