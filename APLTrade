@@ -51,6 +51,10 @@ local function apiPost(action, bodyTable)
         Body = HttpService:JSONEncode(bodyTable or {}),
     })
     if not ok or type(res) ~= "table" or not res.Body then return nil end
+    -- Thêm 3 dòng này để báo lỗi lên console nếu sai key
+    if res.StatusCode == 403 then
+        warn("[BotTrade] Bị từ chối 403 - Sai API Key hoặc hosting chặn header X-Bot-Key!")
+    end
     local decOk, decoded = pcall(HttpService.JSONDecode, HttpService, res.Body)
     return decOk and decoded or nil
 end
