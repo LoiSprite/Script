@@ -388,6 +388,7 @@ local catalogItems = {}
 local avoidJobIds = {}
 local failedJobIds = {}
 local lastHopTry = 0
+local lastAttemptedJobId = nil
 
 local function updateAvoidJobs(list)
     if type(list) ~= "table" then return end
@@ -434,6 +435,11 @@ local readyBusy = false
 table.insert(connections, TeleportService.TeleportInitFailed:Connect(function(player, result, errMsg)
     if player == Players.LocalPlayer then
         warn("[BotTrade] Chuyển server thất bại:", tostring(result), tostring(errMsg))
+        if lastAttemptedJobId then
+            failedJobIds[lastAttemptedJobId] = true
+        end
+        -- Cho phép thử nhảy sang server vắng khác sau 10 giây thay vì chờ 3 phút
+        lastHopTry = os.clock() - (HOP_CFG.CooldownSec - 10)
     end
 end))
 
@@ -477,9 +483,11 @@ local function hopLowServer()
     end
 
     log("Đang chuyển sang server vắng hơn (" .. bestPlaying .. "/" .. maxP .. " người):", bestId)
+    lastAttemptedJobId = bestId
     local tpOk, tpErr = pcall(function()
         TeleportService:TeleportToPlaceInstance(game.PlaceId, bestId, Players.LocalPlayer)
     end)
+
     if not tpOk then
         failedJobIds[bestId] = true
         warn("[BotTrade] Lỗi teleport:", tpErr)
