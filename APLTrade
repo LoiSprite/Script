@@ -1,5 +1,5 @@
 -- ============================================================
--- VŨ TRỤ LỢI SPRITE - AUTO TRADE BOT V6 (3 BOT + AUTO HOP + AUTO STOCK FIFO)
+-- VŨ TRỤ LỢI SPRITE - AUTO TRADE BOT V6.1 (3 BOT + AUTO GIFT VOUCHER + FIFO)
 -- Dùng chung 1 file cho cả 3 acc: tự báo kho thực tế, tách phòng,
 -- tự nhận bơm đồ 1 chiều từ Whitelist & TỰ CỘNG STOCK LÊN WEB THEO CHỦ HÀNG!
 -- Dừng bot bất cứ lúc nào: _G.APL_TRADE.stop()
@@ -267,13 +267,20 @@ local function buildIndex()
 
     if Pets then
         for _, s in ipairs(Pets.Stacks or {}) do
-            if not s.bound then
+            if not s.bound or string.sub(tostring(s.key or ""), 1, 3) == "gp_" then
                 addStack(s.key, s.field, s.name)
                 if s.char and Defs then
                     local ok, form = pcall(Defs.Form, s.char, false)
                     if ok and type(form) == "table" then addStack(s.key, s.field, form.name) end
                 end
             end
+        end
+        if index[norm("gp_drops")] then
+            local gpDropsEntry = index[norm("gp_drops")]
+            addName("2x Drops Voucher", gpDropsEntry)
+            addName("2x Drops", gpDropsEntry)
+            addName("x2 Drops Voucher", gpDropsEntry)
+            addName("x2 Drops", gpDropsEntry)
         end
         for key, def in pairs(Pets.Defs or {}) do
             local entry = { kind = "pet", key = key, label = def.name }
@@ -766,6 +773,74 @@ local function addOne(pick)
     return res
 end
 
+-- Danh sách Voucher bị game chặn bỏ vào khung Trade -> Tự động chuyển sang Gift thẳng bằng Voucher trong Shop!
+local DIRECT_GIFT_MAP = {
+    ["gpdrops"]        = "gp_drops",
+    ["2xdropsvoucher"] = "gp_drops",
+    ["2xdrops"]        = "gp_drops",
+    ["x2dropsvoucher"] = "gp_drops",
+    ["x2drops"]        = "gp_drops",
+}
+local runtimeDirectGift = {}
+
+local function resolveDirectGiftKey(entry, order)
+    local ek = tostring(entry and entry.key or "")
+    if runtimeDirectGift[ek] then
+        return runtimeDirectGift[ek]
+    end
+    local byEntry = DIRECT_GIFT_MAP[norm(ek)]
+    if byEntry then return byEntry end
+    local byOrder = DIRECT_GIFT_MAP[norm(order and order.item_name or "")]
+    if byOrder then return byOrder end
+    local byDisp = DIRECT_GIFT_MAP[norm(order and order.display_name or "")]
+    if byDisp then return byDisp end
+    return nil
+end
+
+-- Gửi Gift Gamepass trực tiếp bằng Voucher trong túi (Remotes.Gift:InvokeServer("send", giftKey, userId))
+local function sendDirectVoucherGift(entry, giftKey, partner)
+    local dBefore = getData()
+    local beforeQty = (type(dBefore) == "table" and entry.field)
+        and math.max(0, math.floor(tonumber(dBefore[entry.field]) or 0))
+        or 0
+
+    local res = invoke("Gift", "send", giftKey, partner.UserId)
+
+    -- Trường hợp 1: Server trả về { ok = true } hoặc boolean true
+    if isOk(res) or res == true then
+        waitFor(2.5, function()
+            local dCur = getData()
+            if type(dCur) ~= "table" or not entry.field then return true end
+            return math.max(0, math.floor(tonumber(dCur[entry.field]) or 0)) < beforeQty
+        end)
+        return true, "ok"
+    end
+
+    -- Trường hợp 2: Server trả về { ok = false, msg = "..." } hoặc false
+    if (type(res) == "table" and res.ok == false) or res == false then
+        task.wait(0.45)
+        local dAfter = getData()
+        local afterQty = (type(dAfter) == "table" and entry.field)
+            and math.max(0, math.floor(tonumber(dAfter[entry.field]) or 0))
+            or beforeQty
+        if beforeQty > 0 and afterQty < beforeQty then
+            return true, "ok"
+        end
+        return false, msgOf(res)
+    end
+
+    -- Trường hợp 3: Server không trả table chuẩn -> Đối chiếu số lượng Voucher trong túi giảm đi 1
+    local decreased = waitFor(3.0, function()
+        local dCur = getData()
+        if type(dCur) ~= "table" or not entry.field then return false end
+        return math.max(0, math.floor(tonumber(dCur[entry.field]) or 0)) < beforeQty
+    end)
+    if decreased then
+        return true, "ok"
+    end
+    return false, msgOf(res)
+end
+
 local function processOrder(d, order)
     local orderId = order.id
     local targetName = order.roblox_username
@@ -790,7 +865,7 @@ local function processOrder(d, order)
     wantRank = string.gsub(wantRank, "^RANK%s*", "")
     wantRank = string.gsub(wantRank, "%s+", "")
 
-    local want = { entry = entry, left = leftQty, shiny = shiny, rank = wantRank, fails = 0, label = order.display_name or entry.label }
+    local want = { entry = entry, left = leftQty, shiny = shiny, rank = wantRank, fails = 0, lastErr = "", label = order.display_name or entry.label }
     local asks = 0
 
     while running and want.left > 0 do
@@ -803,7 +878,10 @@ local function processOrder(d, order)
             if deliveredNow > 0 then
                 apiPost("partial_complete", { order_id = orderId, delivered_qty = deliveredNow })
             else
-                apiPost("out_of_stock", { order_id = orderId, note = "Túi Bot hết vật phẩm " .. want.label .. " — Đã hoàn tiền 100%." })
+                local failNote = (#picks == 0)
+                    and ("Túi Bot hết vật phẩm " .. want.label .. " — Đã hoàn tiền 100%.")
+                    or ("Không thể giao " .. want.label .. " cho " .. targetName .. " (" .. tostring(want.lastErr ~= "" and want.lastErr or "Acc nhận đã sở hữu sẵn hoặc bị chặn") .. ") — Đã hoàn tiền 100%.")
+                apiPost("out_of_stock", { order_id = orderId, note = failNote })
             end
             return
         end
@@ -822,67 +900,127 @@ local function processOrder(d, order)
             partner = findPartnerByName(targetName)
         end
 
-        if partner and not trade then
-            asks = asks + 1
-            outcome = nil
-            log("Gửi lời mời Trade đơn #" .. orderId .. " tới", partner.Name)
-            apiPost("progress", { order_id = orderId, delivered_qty = deliveredNow, note = "Bot " .. Players.LocalPlayer.Name .. " đã gửi lời mời Trade cho " .. partner.Name .. " (lần " .. asks .. "), hãy bấm Chấp nhận!" })
-            local res = invoke("Trade", "ask", partner.UserId)
-            if isOk(res) or trade then
-                waitFor(32, function() return trade ~= nil or outcome ~= nil end)
-            else
-                log("Server từ chối lời mời:", msgOf(res))
-            end
-        end
+        -- NHÁNH 1: AUTO-GIFT TRỰC TIẾP QUA SHOP CHO PASS VOUCHER BỊ CHẶN TRADE (VD: 2x Drops Voucher -> gp_drops)
+        local directGiftKey = resolveDirectGiftKey(entry, order)
+        if partner and directGiftKey then
+            log("🎁 Đơn #" .. orderId .. ": Đang Gift trực tiếp", want.label, "(" .. directGiftKey .. ") cho", partner.Name)
+            apiPost("progress", { order_id = orderId, delivered_qty = deliveredNow, note = "Bot " .. Players.LocalPlayer.Name .. " đang kích hoạt Gift thẳng " .. want.label .. " vào acc " .. partner.Name .. "..." })
 
-        if trade then
-            asks = 0
-            local added = {}
-            for _, pick in ipairs(picks) do
-                if not trade then break end
-                local res = addOne(pick)
-                if isOk(res) then
-                    want.fails = 0
-                    table.insert(added, pick)
-                else
-                    log("Không thêm được:", msgOf(res))
-                    if #added == 0 then want.fails = want.fails + 1 end
-                    break
+            -- Chờ nhẹ 0.8s phòng trường hợp khách vừa mới load nhân vật vào phòng chưa kịp đồng bộ dữ liệu
+            task.wait(0.8)
+            partner = findPartnerByName(targetName)
+            if not partner then
+                apiPost("release", { order_id = orderId, delivered_qty = deliveredNow, note = "Khách " .. targetName .. " vừa rời phòng trước khi kịp Gift, hãy vào lại server cùng Bot " .. Players.LocalPlayer.Name .. "!" })
+                return
+            end
+
+            local okGift, giftMsg = sendDirectVoucherGift(entry, directGiftKey, partner)
+            if okGift then
+                want.left = want.left - 1
+                want.fails = 0
+                want.lastErr = ""
+                local newDelivered = totalQty - want.left
+                log("🎁 Đơn #" .. orderId .. ": Gift thành công " .. newDelivered .. "/" .. totalQty .. " cho", partner.Name)
+                if want.left > 0 then
+                    apiPost("progress", { order_id = orderId, delivered_qty = newDelivered, note = "Bot " .. Players.LocalPlayer.Name .. " đã Gift " .. newDelivered .. "/" .. totalQty .. ", đang gửi tiếp..." })
+                    task.wait(1.2)
                 end
-                task.wait(0.08)
+            else
+                want.lastErr = tostring(giftMsg or "Game từ chối Gift")
+                local lowErr = string.lower(want.lastErr)
+                log("⚠️ Không Gift được", want.label, "cho", partner.Name, "->", want.lastErr)
+                -- Nếu báo khách đã sở hữu sẵn Gamepass (own/already) thì dừng hoàn tiền ngay không cần thử lại lần 2
+                if string.find(lowErr, "own", 1, true) or string.find(lowErr, "already", 1, true) or string.find(lowErr, "have", 1, true) then
+                    want.fails = 2
+                else
+                    want.fails = want.fails + 1
+                    if want.fails < 2 then
+                        task.wait(2.5)
+                    end
+                end
             end
 
-            if trade and #added > 0 then
-                offerReady = true
-                pressReady()
-                waitFor(45, function() return outcome ~= nil end)
+        -- NHÁNH 2: GIAO DỊCH KHUNG TRADE BÌNH THƯỜNG CHO PET / GEAR / EGG / UNIT
+        else
+            if partner and not trade then
+                asks = asks + 1
+                outcome = nil
+                log("Gửi lời mời Trade đơn #" .. orderId .. " tới", partner.Name)
+                apiPost("progress", { order_id = orderId, delivered_qty = deliveredNow, note = "Bot " .. Players.LocalPlayer.Name .. " đã gửi lời mời Trade cho " .. partner.Name .. " (lần " .. asks .. "), hãy bấm Chấp nhận!" })
+                local res = invoke("Trade", "ask", partner.UserId)
+                if isOk(res) or trade then
+                    waitFor(32, function() return trade ~= nil or outcome ~= nil end)
+                else
+                    log("Server từ chối lời mời:", msgOf(res))
+                end
             end
 
             if trade then
-                invoke("Trade", "cancel")
-                waitFor(3, function() return outcome ~= nil end)
-                trade = nil
-            end
+                asks = 0
+                local added = {}
+                local switchedToDirectGift = false
 
-            if outcome and outcome.kind == "done" then
-                for _, pk in ipairs(added) do
-                    want.left = want.left - pk.qty
-                    if pk.kind ~= "egg" then sentIds[pk.id] = true end
+                for _, pick in ipairs(picks) do
+                    if not trade then break end
+                    local res = addOne(pick)
+                    if isOk(res) then
+                        want.fails = 0
+                        table.insert(added, pick)
+                    else
+                        local errTxt = msgOf(res)
+                        local lowTxt = string.lower(errTxt)
+                        want.lastErr = errTxt
+                        log("Không thêm được:", errTxt)
+
+                        -- Tự động thích ứng: Nếu sau này game khóa thêm bất kỳ Voucher gp_* nào khác không cho Trade -> Tự chuyển sang Auto-Gift ngay lập tức!
+                        if string.sub(tostring(entry.key or ""), 1, 3) == "gp_"
+                           and (string.find(lowTxt, "cannot be transferred", 1, true) or string.find(lowTxt, "voucher", 1, true) or string.find(lowTxt, "transfer", 1, true)) then
+                            runtimeDirectGift[entry.key] = entry.key
+                            switchedToDirectGift = true
+                            log("🔄 Phát hiện", entry.key, "bị game khóa Trade -> Tự động chuyển sang Gift trực tiếp qua Shop!")
+                            break
+                        end
+
+                        if #added == 0 then want.fails = want.fails + 1 end
+                        break
+                    end
+                    task.wait(0.08)
                 end
-                local newDelivered = totalQty - want.left
-                log("Đơn #" .. orderId .. ": Đã giao " .. newDelivered .. "/" .. totalQty)
-                if want.left > 0 then
-                    apiPost("progress", { order_id = orderId, delivered_qty = newDelivered, note = "Bot " .. Players.LocalPlayer.Name .. " đã giao " .. newDelivered .. "/" .. totalQty .. ", đang mở trade tiếp..." })
-                    task.wait(2)
+
+                if trade and #added > 0 and not switchedToDirectGift then
+                    offerReady = true
+                    pressReady()
+                    waitFor(45, function() return outcome ~= nil end)
                 end
+
+                if trade then
+                    invoke("Trade", "cancel")
+                    waitFor(3, function() return outcome ~= nil end)
+                    trade = nil
+                end
+
+                if switchedToDirectGift then
+                    task.wait(1.0)
+                elseif outcome and outcome.kind == "done" then
+                    for _, pk in ipairs(added) do
+                        want.left = want.left - pk.qty
+                        if pk.kind ~= "egg" then sentIds[pk.id] = true end
+                    end
+                    local newDelivered = totalQty - want.left
+                    log("Đơn #" .. orderId .. ": Đã giao " .. newDelivered .. "/" .. totalQty)
+                    if want.left > 0 then
+                        apiPost("progress", { order_id = orderId, delivered_qty = newDelivered, note = "Bot " .. Players.LocalPlayer.Name .. " đã giao " .. newDelivered .. "/" .. totalQty .. ", đang mở trade tiếp..." })
+                        task.wait(2)
+                    end
+                else
+                    task.wait(4)
+                end
+            elseif asks >= API_CFG.MaxAsks then
+                apiPost("release", { order_id = orderId, delivered_qty = totalQty - want.left, note = "Bot " .. Players.LocalPlayer.Name .. " đã gửi " .. asks .. " lời mời nhưng chưa thấy chấp nhận. Hãy đứng yên để nhận lại!" })
+                return
             else
-                task.wait(4)
+                task.wait(6)
             end
-        elseif asks >= API_CFG.MaxAsks then
-            apiPost("release", { order_id = orderId, delivered_qty = totalQty - want.left, note = "Bot " .. Players.LocalPlayer.Name .. " đã gửi " .. asks .. " lời mời nhưng chưa thấy chấp nhận. Hãy đứng yên để nhận lại!" })
-            return
-        else
-            task.wait(6)
         end
     end
 
@@ -928,7 +1066,7 @@ task.spawn(function()
     task.wait(0.8)
     sendHeartbeat(getData() or d)
     local lastHb = os.clock()
-    log("Bot V6 (Multi-Bot + Auto Stock FIFO theo Chủ Hàng) đã sẵn sàng!")
+    log("Bot V6.1 (Multi-Bot + Auto Gift Pass Voucher + Auto Stock FIFO) đã sẵn sàng!")
 
     while running do
         if restockSession ~= nil or trade ~= nil then
