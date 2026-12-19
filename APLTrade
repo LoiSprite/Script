@@ -1,12 +1,13 @@
 -- ============================================================
--- VŨ TRỤ LỢI SPRITE - AUTO TRADE BOT V5 (3 BOT + AUTO HOP + WHITELIST RESTOCK)
--- Dùng chung 1 file cho cả 3 acc: tự báo kho, tách phòng, tự nhận bơm đồ 1 chiều
+-- VŨ TRỤ LỢI SPRITE - AUTO TRADE BOT V6 (3 BOT + AUTO HOP + AUTO STOCK FIFO)
+-- Dùng chung 1 file cho cả 3 acc: tự báo kho thực tế, tách phòng,
+-- tự nhận bơm đồ 1 chiều từ Whitelist & TỰ CỘNG STOCK LÊN WEB THEO CHỦ HÀNG!
 -- Dừng bot bất cứ lúc nào: _G.APL_TRADE.stop()
 -- ============================================================
 
 local API_CFG = {
     BaseUrl = "https://loispriterb.com/api_autotrade.php",
-    ApiKey = "LoiSpriteRB_AutoTrade_APL2026", -- Thay đúng API Key mới trong Admin Panel
+    ApiKey = "LoiSpriteRB_AutoTrade_APL2026", -- Giữ đúng API Key trong Admin Panel của bạn
     PollInterval = 4,
     HeartbeatInterval = 30,
     WaitJoinSec = 20,
@@ -411,7 +412,7 @@ local function pickFromBag(d, want, reserved)
 end
 
 -- ============================================================
--- ĐỒNG BỘ KHO, WHITELIST BƠM ĐỒ & AUTO SERVER HOP
+-- ĐỒNG BỘ KHO, WHITELIST BƠM ĐỒ TỰ LÊN STOCK & AUTO SERVER HOP
 -- ============================================================
 local catalogItems = {}
 local avoidJobIds = {}
@@ -449,25 +450,29 @@ local function snapshotStockByCatalog(d)
     return snap
 end
 
-local function diffRestockSummary(beforeSnap, afterSnap)
+-- Tính chính xác cả chuỗi tóm tắt lẫn danh sách {id, qty} để Web tự cộng Stock & xếp lô FIFO theo Chủ Hàng!
+local function calcRestockDiff(beforeSnap, afterSnap)
     local addedParts = {}
+    local addedItems = {}
     for _, it in ipairs(catalogItems) do
         local k = tostring(it.id)
         local b = tonumber(beforeSnap[k]) or 0
         local a = tonumber(afterSnap[k]) or 0
         if a > b then
+            local delta = a - b
             local label = tostring(it.display_name or it.item_name)
             if it.is_shiny then label = "Shiny " .. label end
             if type(it.item_rank) == "string" and it.item_rank ~= "" and it.item_rank ~= "RANDOM" then
                 label = label .. " [Rank " .. it.item_rank .. "]"
             end
-            table.insert(addedParts, "+" .. tostring(a - b) .. "x " .. label)
+            table.insert(addedParts, "+" .. tostring(delta) .. "x " .. label)
+            table.insert(addedItems, { id = tonumber(it.id), qty = delta })
         end
     end
-    if #addedParts == 0 then
-        return "Đã nhận trade bơm kho 1 chiều (vật phẩm ngoài danh mục đang mở hoặc đang cập nhật túi đồ)"
-    end
-    return table.concat(addedParts, ", ")
+    local sumTxt = (#addedParts > 0)
+        and table.concat(addedParts, ", ")
+        or "Đã nhận trade bơm kho 1 chiều (vật phẩm chưa tạo trên danh mục Web)"
+    return sumTxt, addedItems
 end
 
 local function sendHeartbeat(d)
@@ -503,7 +508,7 @@ local outcome = nil
 local offerReady = false
 local readyBusy = false
 local busyCustomerOrder = false
-local restockSession = nil -- Lưu trạng thái khi đang nhận bơm đồ 1 chiều từ Whitelist
+local restockSession = nil
 
 table.insert(connections, TeleportService.TeleportInitFailed:Connect(function(player, result, errMsg)
     if player == Players.LocalPlayer then
@@ -527,7 +532,6 @@ end
 local overlapSince = nil
 
 local function hopLowServer()
-    -- Tuyệt đối không nhảy server khi đang giao đơn khách hoặc đang nhận bơm kho Whitelist
     if not HOP_CFG.Enabled or trade or busyCustomerOrder or restockSession ~= nil then
         return false
     end
@@ -606,11 +610,10 @@ local function hopLowServer()
 end
 
 -- ============================================================
--- XỬ LÝ KHUNG TRADE (GIAO ĐƠN KHÁCH + NHẬN BƠM KHO WHITELIST 1 CHIỀU)
+-- XỬ LÝ KHUNG TRADE (GIAO ĐƠN KHÁCH + NHẬN BƠM KHO TỰ LÊN STOCK)
 -- ============================================================
 local function pressReady()
     if not trade or trade.youReady or readyBusy then return end
-    -- Khi nhận bơm kho 1 chiều: CHỈ bấm Ready sau khi đối phương (Whitelist) đã bấm Ready bên kia
     if restockSession ~= nil then
         local partnerReady = (trade.themReady == true) or (trade.partnerReady == true) or (trade.otherReady == true)
         if not partnerReady and (os.clock() - restockSession.startedAt) < 8 then
@@ -679,8 +682,9 @@ table.insert(connections, TradeEv.OnClientEvent:Connect(function(kind, payload)
                 fromId = fromId,
                 startedAt = os.clock(),
                 beforeSnap = beforeSnap,
+                token = Players.LocalPlayer.Name .. "_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
             }
-            log("📦 Nhận lời mời BƠM KHO 1 CHIỀU từ Whitelist:", senderPl.Name)
+            log("📦 Nhận lời mời BƠM KHO TỰ ĐỘNG từ Whitelist:", senderPl.Name)
             task.spawn(function()
                 local r = invoke("Trade", "yes", fromId)
                 if not isOk(r) and not trade then
@@ -708,16 +712,26 @@ table.insert(connections, TradeEv.OnClientEvent:Connect(function(kind, payload)
         }
         if finishedRestock and kind == "done" then
             task.spawn(function()
-                task.wait(1.2)
-                local dNow = getData()
-                local afterSnap = snapshotStockByCatalog(dNow)
-                local summary = diffRestockSummary(finishedRestock.beforeSnap, afterSnap)
+                -- Đợi dữ liệu túi đồ đồng bộ hoàn tất (thử tối đa 3.5s nếu server game trả gói tin chậm)
+                local summary, addedItems = "", {}
+                local dNow = nil
+                for attempt = 1, 6 do
+                    task.wait(0.6)
+                    dNow = getData()
+                    local afterSnap = snapshotStockByCatalog(dNow)
+                    summary, addedItems = calcRestockDiff(finishedRestock.beforeSnap, afterSnap)
+                    if #addedItems > 0 then
+                        break
+                    end
+                end
                 log("📦 Bơm kho hoàn tất từ", finishedRestock.fromName, "->", summary)
                 sendHeartbeat(dNow)
                 needImmediateSync = true
                 apiPost("restock_log", {
                     from_username = finishedRestock.fromName,
                     summary = summary,
+                    added_items = addedItems,
+                    batch_token = finishedRestock.token,
                 })
             end)
         end
@@ -894,7 +908,6 @@ task.spawn(function()
     while running do
         task.wait(1)
         pressReady()
-        -- Tự hủy phiên bơm đồ nếu bị treo quá 90 giây để không kẹt đơn khách
         if restockSession and (os.clock() - restockSession.startedAt) > 90 then
             warn("[BotTrade] Phiên bơm kho quá 90s chưa hoàn tất, tự hủy để đón khách.")
             restockSession = nil
@@ -915,10 +928,9 @@ task.spawn(function()
     task.wait(0.8)
     sendHeartbeat(getData() or d)
     local lastHb = os.clock()
-    log("Bot V5 (Multi-Bot + Whitelist Restock 1 Chiều) đã sẵn sàng!")
+    log("Bot V6 (Multi-Bot + Auto Stock FIFO theo Chủ Hàng) đã sẵn sàng!")
 
     while running do
-        -- Nếu đang mở khung nhận bơm kho từ Whitelist thì chờ xong mới nhận đơn khách
         if restockSession ~= nil or trade ~= nil then
             task.wait(1.5)
         else
